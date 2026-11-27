@@ -32,6 +32,12 @@ const Box kPresets { 247.82f, 39.01f, 417.95f, 89.43f };
         ga.addLineOfText (f, t, 0.0f, 0.0f);
         return ga.getBoundingBox (0, -1, true).getWidth();
     }
+
+    juce::Rectangle<int> scaledRect (float x0, float y0, float x1, float y1, float s, int margin)
+    {
+        return juce::Rectangle<int> (juce::roundToInt (x0 * s) - margin, juce::roundToInt (y0 * s) - margin,
+                                     juce::roundToInt ((x1 - x0) * s) + 2 * margin, juce::roundToInt ((y1 - y0) * s) + 2 * margin);
+    }
 }
 
 //==============================================================================
@@ -62,6 +68,27 @@ juce::Font LoamLookAndFeel::handFont (float emPixels) const
     return juce::Font (juce::FontOptions (typeface).withHeight (emPixels * kHeightPerEm));
 }
 
+void LoamLookAndFeel::prepareKnobs (int d)
+{
+    // les potards sont réduits une seule fois à la taille d'affichage (au lieu de l'être à chaque dessin)
+    for (size_t i = 0; i < 8; ++i)
+        if (knobImages[i].isValid())
+            scaledKnobs[i] = knobImages[i].rescaled (d, d, juce::Graphics::highResamplingQuality);
+
+    // l'ombre floue est dessinée une seule fois dans une image
+    const float s = (float) d / (30.5f * kMm);
+    shadowPad = juce::roundToInt (16.0f * s) + 2;
+    shadowImage = juce::Image (juce::Image::ARGB, d + 2 * shadowPad, d + 2 * shadowPad, true);
+
+    juce::Graphics sg (shadowImage);
+    juce::Path disc;
+    disc.addEllipse ((float) shadowPad, (float) shadowPad, (float) d, (float) d);
+    juce::DropShadow (juce::Colour::fromRGBA (40, 25, 10, 110), juce::roundToInt (7.0f * s),
+                      { 0, juce::roundToInt (3.0f * s) }).drawForPath (sg, disc);
+
+    preparedDiameter = d;
+}
+
 void LoamLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
                                         float start, float end, juce::Slider& slider)
 {
@@ -85,22 +112,20 @@ void LoamLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w, 
         g.strokePath (fill, juce::PathStrokeType (rail * 0.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
-    // potard dessiné, qui tourne avec la valeur ; son repère suit l'extrémité de la jauge
-    const auto& img = knobImages[(size_t) idx];
-    const float d = 30.5f * kMm * s;
+    // ombre (image préparée) puis potard (image déjà à la bonne taille, juste tournée)
+    const int d = juce::jmax (8, juce::roundToInt (30.5f * kMm * s));
+    if (d != preparedDiameter)
+        prepareKnobs (d);
 
-    juce::Path disc;
-    disc.addEllipse (cx - d * 0.5f, cy - d * 0.5f, d, d);
-    juce::DropShadow (juce::Colour::fromRGBA (40, 25, 10, 110), juce::roundToInt (7.0f * s),
-                      { 0, juce::roundToInt (3.0f * s) }).drawForPath (g, disc);
+    g.drawImageAt (shadowImage, juce::roundToInt (cx - (float) d * 0.5f) - shadowPad,
+                   juce::roundToInt (cy - (float) d * 0.5f) - shadowPad);
 
+    const auto& img = scaledKnobs[(size_t) idx];
     if (img.isValid())
     {
-        const auto t = juce::AffineTransform::scale (d / (float) img.getWidth(), d / (float) img.getHeight())
-                           .translated (-d * 0.5f, -d * 0.5f)
-                           .rotated (angle)
-                           .translated (cx, cy);
-        g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+        const auto t = juce::AffineTransform::translation (cx - (float) d * 0.5f, cy - (float) d * 0.5f)
+                           .rotated (angle, cx, cy);
+        g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
         g.drawImageTransformed (img, t, false);
     }
 }
@@ -163,6 +188,7 @@ LoamEditor::LoamEditor (LoamProcessor& p)
     : AudioProcessorEditor (&p), proc (p)
 {
     setLookAndFeel (&laf);
+    setOpaque (true);                                   // toute la fenêtre est dessinée : pas de fond à repeindre derrière
     background = juce::ImageCache::getFromMemory (BinaryData::background_jpg, BinaryData::background_jpgSize);
 
     for (int i = 0; i < 8; ++i)
@@ -174,7 +200,8 @@ LoamEditor::LoamEditor (LoamProcessor& p)
         k.slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f,
                                       juce::MathConstants<float>::pi * 2.75f, true);
         k.slider.getProperties().set ("knob", i);
-        k.slider.onValueChange = [this] { repaint(); };         // met à jour les valeurs écrites
+        // seul le petit cadre de la valeur est redessiné (le potard se redessine tout seul)
+        k.slider.onValueChange = [this, i] { repaint (valueSpecs[(size_t) i].area); };
         addAndMakeVisible (k.slider);
 
         k.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
@@ -302,63 +329,58 @@ void LoamEditor::loadPreset()
 //==============================================================================
 void LoamEditor::paint (juce::Graphics& g)
 {
-    const float s = (float) getWidth() / kRefW;
+    // le fond est déjà à la taille de la fenêtre ; JUCE ne redessine que la zone demandée
+    if (scaledBackground.isValid())
+        g.drawImageAt (scaledBackground, 0, 0);
+    else
+        g.fillAll (juce::Colours::black);
 
-    g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
-    g.drawImage (background, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
+    const auto clip = g.getClipBounds();
 
-    // noms sur les rubans, valeurs dans les petits cadres
-    for (int i = 0; i < 8; ++i)
+    // noms sur les rubans et valeurs dans les petits cadres (mise en forme préparée dans resized())
+    for (size_t i = 0; i < 8; ++i)
     {
-        const auto& k = kKnobs[i];
+        const auto& ns = nameSpecs[i];
+        if (clip.intersects (ns.area))
+        {
+            g.setFont (ns.font);
+            g.setColour (laf.ink);
+            g.drawSingleLineText (kNames[i], ns.x, ns.baseline, juce::Justification::horizontallyCentred);
+        }
 
-        float em = (k.ny1 - k.ny0) * 1.15f * s;
-        auto f = laf.handFont (em);
-        const float maxName = (k.nx1 - k.nx0) * s * 0.9f;
-        while (textWidth (f, kNames[i]) > maxName) { em *= 0.95f; f = laf.handFont (em); }
-
-        g.setFont (f);
-        g.setColour (laf.ink);
-        g.drawSingleLineText (kNames[i], juce::roundToInt ((k.nx0 + k.nx1) * 0.5f * s),
-                              juce::roundToInt ((k.ny0 + k.ny1) * 0.5f * s + LoamLookAndFeel::kBaselineShift * em),
-                              juce::Justification::horizontallyCentred);
-
-        const auto text = knobs[(size_t) i].slider.getTextFromValue (knobs[(size_t) i].slider.getValue());
-        float vem = (k.vy1 - k.vy0) * 1.05f * s;
-        auto vf = laf.handFont (vem);
-        const float maxVal = (k.vx1 - k.vx0) * s * 0.9f;
-        while (textWidth (vf, text) > maxVal) { vem *= 0.95f; vf = laf.handFont (vem); }
-
-        g.setFont (vf);
-        g.setColour (juce::Colour (0xff3c3430));
-        g.drawSingleLineText (text, juce::roundToInt ((k.vx0 + k.vx1) * 0.5f * s),
-                              juce::roundToInt ((k.vy0 + k.vy1) * 0.5f * s + LoamLookAndFeel::kBaselineShift * vem),
-                              juce::Justification::horizontallyCentred);
+        const auto& vs = valueSpecs[i];
+        if (clip.intersects (vs.area))
+        {
+            g.setFont (vs.font);
+            g.setColour (juce::Colour (0xff3c3430));
+            g.drawSingleLineText (knobs[i].slider.getTextFromValue (knobs[i].slider.getValue()),
+                                  vs.x, vs.baseline, juce::Justification::horizontallyCentred);
+        }
     }
 
     // titre en grand, sous-titre en dessous plus petit et en gris foncé, alignés à gauche
-    const float lx = (kTitle.x0 + 14.0f) * s;
-    const float avail = (kPresets.x0 - kTitle.x0 - 30.0f) * s;
-    float em = (kTitle.y1 - kTitle.y0) * 1.1f * s;
-    auto tf = laf.handFont (em);
-    while (textWidth (tf, "LOAM") > avail) { em *= 0.95f; tf = laf.handFont (em); }
+    if (clip.intersects (titleArea))
+    {
+        g.setFont (titleSpec.font);
+        g.setColour (juce::Colour (0xff18130f));
+        g.drawSingleLineText ("LOAM", titleSpec.x, titleSpec.baseline, juce::Justification::left);
 
-    const float top = kTitle.y0 * s + 3.0f * s;
-    g.setFont (tf);
-    g.setColour (juce::Colour (0xff18130f));
-    g.drawSingleLineText ("LOAM", juce::roundToInt (lx), juce::roundToInt (top + 0.836f * em), juce::Justification::left);
-
-    const float sub = em * 0.36f;
-    g.setFont (laf.handFont (sub));
-    g.setColour (juce::Colour (0xff4e4a48));
-    g.drawSingleLineText ("Cassette degradation", juce::roundToInt (lx + 4.0f * s),
-                          juce::roundToInt (top + 0.98f * em + 0.836f * sub), juce::Justification::left);
+        g.setFont (subtitleSpec.font);
+        g.setColour (juce::Colour (0xff4e4a48));
+        g.drawSingleLineText ("Cassette degradation", subtitleSpec.x, subtitleSpec.baseline, juce::Justification::left);
+    }
 }
 
 void LoamEditor::resized()
 {
     const float s = (float) getWidth() / kRefW;
 
+    // fond mis à la taille de la fenêtre une seule fois (et non à chaque dessin)
+    if (background.isValid() && getWidth() > 0 && getHeight() > 0
+        && (scaledBackground.getWidth() != getWidth() || scaledBackground.getHeight() != getHeight()))
+        scaledBackground = background.rescaled (getWidth(), getHeight(), juce::Graphics::highResamplingQuality);
+
+    // potards
     for (int i = 0; i < 8; ++i)
     {
         const int sz = juce::roundToInt (92.0f * s);
@@ -377,4 +399,50 @@ void LoamEditor::resized()
                        juce::roundToInt (bw * s), juce::roundToInt (ph * 0.40f * s));
     loadBtn.setBounds (juce::roundToInt ((px + bw + 6.0f) * s), juce::roundToInt (by * s),
                        juce::roundToInt (bw * s), juce::roundToInt (ph * 0.40f * s));
+
+    // textes : polices et positions calculées ici une seule fois
+    for (size_t i = 0; i < 8; ++i)
+    {
+        const auto& k = kKnobs[i];
+
+        float em = (k.ny1 - k.ny0) * 1.15f * s;
+        auto f = laf.handFont (em);
+        const float maxName = (k.nx1 - k.nx0) * s * 0.9f;
+        while (textWidth (f, kNames[i]) > maxName) { em *= 0.95f; f = laf.handFont (em); }
+
+        nameSpecs[i].font = f;
+        nameSpecs[i].x = juce::roundToInt ((k.nx0 + k.nx1) * 0.5f * s);
+        nameSpecs[i].baseline = juce::roundToInt ((k.ny0 + k.ny1) * 0.5f * s + LoamLookAndFeel::kBaselineShift * em);
+        nameSpecs[i].area = scaledRect (k.nx0, k.ny0, k.nx1, k.ny1, s, 2);
+
+        float vem = (k.vy1 - k.vy0) * 1.05f * s;
+        auto vf = laf.handFont (vem);
+        const float maxVal = (k.vx1 - k.vx0) * s * 0.9f;
+        while (textWidth (vf, "10.0 kHz") > maxVal) { vem *= 0.95f; vf = laf.handFont (vem); }   // la plus longue valeur possible
+
+        valueSpecs[i].font = vf;
+        valueSpecs[i].x = juce::roundToInt ((k.vx0 + k.vx1) * 0.5f * s);
+        valueSpecs[i].baseline = juce::roundToInt ((k.vy0 + k.vy1) * 0.5f * s + LoamLookAndFeel::kBaselineShift * vem);
+        valueSpecs[i].area = scaledRect (k.vx0, k.vy0, k.vx1, k.vy1, s, 3);
+    }
+
+    // titre et sous-titre
+    const float lx = (kTitle.x0 + 14.0f) * s;
+    const float avail = (kPresets.x0 - kTitle.x0 - 30.0f) * s;
+    float em = (kTitle.y1 - kTitle.y0) * 1.1f * s;
+    auto tf = laf.handFont (em);
+    while (textWidth (tf, "LOAM") > avail) { em *= 0.95f; tf = laf.handFont (em); }
+
+    const float top = kTitle.y0 * s + 3.0f * s;
+    const float sub = em * 0.36f;
+
+    titleSpec.font = tf;
+    titleSpec.x = juce::roundToInt (lx);
+    titleSpec.baseline = juce::roundToInt (top + 0.836f * em);
+
+    subtitleSpec.font = laf.handFont (sub);
+    subtitleSpec.x = juce::roundToInt (lx + 4.0f * s);
+    subtitleSpec.baseline = juce::roundToInt (top + 0.98f * em + 0.836f * sub);
+
+    titleArea = scaledRect (kTitle.x0, kTitle.y0, kPresets.x0, kTitle.y1, s, 4);
 }
