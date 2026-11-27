@@ -11,6 +11,14 @@ namespace
     constexpr float kWowDepthMs     = 4.5f;     // amplitude du wow à 100 %
     constexpr float kFlutterDepthMs = 0.45f;    // amplitude du flutter à 100 %
 
+    // approximation rationnelle de tanh (erreur < 2 %), bien plus rapide que std::tanh
+    inline float fastTanh (float x)
+    {
+        x = juce::jlimit (-3.0f, 3.0f, x);
+        const float x2 = x * x;
+        return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+    }
+
     const char* const kIds[8] = { "wow", "flutter", "warmth", "hiss", "age", "lowCut", "highCut", "mix" };
 }
 
@@ -173,6 +181,7 @@ void LoamProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     hissLpK = 1.0f - std::exp (-kTwoPi * juce::jmin (9000.0f, 0.45f * fs) / fs);
 
     // Le wow/flutter demande un retard moyen : on le déclare à l'hôte (compensation de latence)
+    prevDelay = kBaseDelayMs * 0.001f * fs;
     setLatencySamples ((int) std::round (kBaseDelayMs * 0.001 * sampleRate));
 }
 
@@ -199,91 +208,118 @@ void LoamProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
     highCutS.setTargetValue (highCutP->load());
     mixS.setTargetValue (mixP->load());
 
-    const float fs         = (float) sr;
-    const float baseDelay  = kBaseDelayMs * 0.001f * fs;
-    const float wowDepth   = kWowDepthMs * 0.001f * fs;
-    const float flutDepth  = kFlutterDepthMs * 0.001f * fs;
+    const float fs        = (float) sr;
+    const float nyq       = 0.45f * fs;
+    const float baseDelay = kBaseDelayMs * 0.001f * fs;
+    const float wowDepth  = kWowDepthMs * 0.001f * fs;
+    const float flutDepth = kFlutterDepthMs * 0.001f * fs;
 
     float* ch[2] { buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : nullptr };
 
-    for (int i = 0; i < n; ++i)
+    // Optimisation : les réglages, les modulations et les coefficients de filtres ne sont recalculés
+    // que toutes les 16 échantillons (0,3 ms). Le calcul par échantillon se limite à l'essentiel.
+    constexpr int kChunk = 16;
+
+    for (int start = 0; start < n; start += kChunk)
     {
-        const float wow = wowS.getNextValue(),   flutter = flutterS.getNextValue();
-        const float warm = warmthS.getNextValue(), hiss = hissS.getNextValue();
-        const float age = ageS.getNextValue();
-        const float lowCut = lowCutS.getNextValue(), highCut = highCutS.getNextValue();
-        const float mix = mixS.getNextValue();
+        const int len = juce::jmin (kChunk, n - start);
+        const float lenF = (float) len;
+
+        const float wow = wowS.getNextValue();         wowS.skip (len - 1);
+        const float flutter = flutterS.getNextValue(); flutterS.skip (len - 1);
+        const float warm = warmthS.getNextValue();     warmthS.skip (len - 1);
+        const float hiss = hissS.getNextValue();       hissS.skip (len - 1);
+        const float age = ageS.getNextValue();         ageS.skip (len - 1);
+        const float lowCut = lowCutS.getNextValue();   lowCutS.skip (len - 1);
+        const float highCut = highCutS.getNextValue(); highCutS.skip (len - 1);
+        const float mix = mixS.getNextValue();         mixS.skip (len - 1);
 
         // --- AGE : modifie plusieurs réglages à la fois (jamais un simple "volume" des autres effets)
-        const float wowE    = wow + 0.50f * age * (1.0f - wow);          // plus d'instabilité lente
-        const float flutE   = flutter + 0.40f * age * (1.0f - flutter);  // plus de tremblement rapide
-        const float hcE     = highCut + 0.70f * age * (1.0f - highCut);  // bande passante réduite (aigus perdus)
-        const float hissE   = hiss * 0.60f * (1.0f + 0.60f * age);       // souffle un peu plus présent (0 reste 0) ; 100 % = l'ancien 60 %
+        const float wowE  = wow + 0.50f * age * (1.0f - wow);
+        const float flutE = flutter + 0.40f * age * (1.0f - flutter);
+        const float hcE   = highCut + 0.70f * age * (1.0f - highCut);
+        const float hissE = hiss * 0.60f * (1.0f + 0.60f * age);       // 100 % = l'ancien 60 %
 
-        // --- Modulations : sinus + dérive aléatoire lissée (pas parfaitement périodique)
-        p1 += (double) kTwoPi * 0.55 / sr; if (p1 > kTwoPi) p1 -= kTwoPi;
-        p2 += (double) kTwoPi * 1.15 / sr; if (p2 > kTwoPi) p2 -= kTwoPi;
+        // --- Modulations : sinus + dérive aléatoire lissée, avancées de 'len' échantillons
+        p1 += (double) kTwoPi * 0.55 * (double) len / sr; if (p1 > kTwoPi) p1 -= kTwoPi;
+        p2 += (double) kTwoPi * 1.15 * (double) len / sr; if (p2 > kTwoPi) p2 -= kTwoPi;
 
-        if (--c1 <= 0) { n1t = rng.nextFloat() * 2.0f - 1.0f; c1 = (int) (0.5f * fs); }
-        n1 += n1k * (n1t - n1);
-        if (--c2 <= 0) { n2t = rng.nextFloat() * 2.0f - 1.0f; c2 = (int) (0.8f * fs); }
-        n2 += n2k * (n2t - n2);
-        if (--c3 <= 0) { n3t = rng.nextFloat() * 2.0f - 1.0f; c3 = (int) (0.04f * fs); }
-        n3 += n3k * (n3t - n3);
+        c1 -= len; if (c1 <= 0) { n1t = rng.nextFloat() * 2.0f - 1.0f; c1 = (int) (0.5f * fs); }
+        n1 += juce::jmin (1.0f, n1k * lenF) * (n1t - n1);
+        c2 -= len; if (c2 <= 0) { n2t = rng.nextFloat() * 2.0f - 1.0f; c2 = (int) (0.8f * fs); }
+        n2 += juce::jmin (1.0f, n2k * lenF) * (n2t - n2);
+        c3 -= len; if (c3 <= 0) { n3t = rng.nextFloat() * 2.0f - 1.0f; c3 = (int) (0.04f * fs); }
+        n3 += juce::jmin (1.0f, n3k * lenF) * (n3t - n3);
 
-        p3 += (double) kTwoPi * (7.0 * (1.0 + 0.25 * (double) n2)) / sr;    // flutter ~5 à 9 Hz
+        p3 += (double) kTwoPi * (7.0 * (1.0 + 0.25 * (double) n2)) * (double) len / sr;
         if (p3 > kTwoPi) p3 -= kTwoPi;
 
         const float wowMod  = (0.55f * (float) std::sin (p1) + 0.30f * (float) std::sin (p2) + 0.40f * n1) / 1.25f;
         const float flutMod = 0.70f * (float) std::sin (p3) + 0.30f * n3;
 
-        const float delay = baseDelay + wowE * wowDepth * wowMod + flutE * flutDepth * flutMod;
+        // le retard évolue linéairement de la valeur précédente à la nouvelle sur la tranche
+        const float delayEnd = baseDelay + wowE * wowDepth * wowMod + flutE * flutDepth * flutMod;
+        const float dStep    = (delayEnd - prevDelay) / lenF;
+        float dly            = prevDelay;
+        prevDelay            = delayEnd;
 
-        // --- Filtres : coefficients mis à jour toutes les 16 échantillons
-        if ((i & 15) == 0)
-        {
-            lowCutF.setCutoffFrequency (20.0f * std::pow (25.0f, lowCut));
-            const float hcF = juce::jmin (20000.0f * std::pow (0.1f, hcE), 0.45f * fs);
-            hiCutF1.setCutoffFrequency (hcF);
-            hiCutF2.setCutoffFrequency (hcF);
-        }
+        // --- Filtres
+        lowCutF.setCutoffFrequency (20.0f * std::pow (25.0f, lowCut));
+        const float hcF = juce::jmin (20000.0f * std::pow (0.1f, hcE), nyq);
+        hiCutF1.setCutoffFrequency (hcF);
+        hiCutF2.setCutoffFrequency (hcF);
 
         // --- Warmth : saturation douce (gain unitaire en petit signal) + rondeur dans les graves
-        const float drive = 1.0f + 7.0f * warm;
-        const float bias  = 0.12f * warm;
-        const float tb    = std::tanh (bias);
-        const float norm  = 1.0f / (drive * (1.0f - tb * tb));
+        const float drive  = 1.0f + 7.0f * warm;
+        const float bias   = 0.12f * warm;
+        const float tb     = fastTanh (bias);
+        const float deriv  = (fastTanh (bias + 0.001f) - fastTanh (bias - 0.001f)) * 500.0f;
+        const float norm   = 1.0f / (drive * deriv);
         const float satAmt = juce::jmin (1.0f, warm * 3.0f);              // 0 = aucun traitement
-        const float hissAmp = std::pow (juce::jlimit (0.0f, 1.6f, hissE), 1.5f) * 0.05f;
+        const bool  doSat  = satAmt > 0.0005f;
 
-        for (int c = 0; c < numCh; ++c)
+        // --- Hiss : souffle indépendant du signal (rien n'est calculé s'il est à zéro)
+        const float hissAmp2 = std::pow (juce::jlimit (0.0f, 1.6f, hissE), 1.5f) * 0.05f * 2.0f;
+        const bool  doHiss   = hissAmp2 > 1.0e-6f;
+
+        for (int j = 0; j < len; ++j)
         {
-            const float in = ch[c][i];
+            const int i = start + j;
+            dly += dStep;
 
-            // signal sec retardé du retard moyen, pour rester aligné avec le signal traité
-            dryDelay.pushSample (c, in);
-            const float dry = dryDelay.popSample (c, baseDelay);
+            for (int c = 0; c < numCh; ++c)
+            {
+                const float in = ch[c][i];
 
-            wowDelay.pushSample (c, in);
-            float y = wowDelay.popSample (c, delay);
+                // signal sec retardé du retard moyen, pour rester aligné avec le signal traité
+                dryDelay.pushSample (c, in);
+                const float dry = dryDelay.popSample (c, baseDelay);
 
-            // warmth
-            const float sat = (std::tanh (drive * y + bias) - tb) * norm;
-            y = y * (1.0f - satAmt) + sat * satAmt;
-            y += warm * 0.35f * warmLow.processSample (c, y);
+                wowDelay.pushSample (c, in);
+                float y = wowDelay.popSample (c, dly);
 
-            // hiss : bruit indépendant du signal, différent à gauche et à droite, riche en médiums/aigus
-            const float nz = rng.nextFloat() * 2.0f - 1.0f;
-            hissHp[c] += hissHpK * (nz - hissHp[c]);
-            const float hp = nz - hissHp[c];
-            hissLp[c] += hissLpK * (hp - hissLp[c]);
-            y += hissLp[c] * hissAmp * 2.0f;
+                if (doSat)
+                {
+                    const float sat = (fastTanh (drive * y + bias) - tb) * norm;
+                    y = y * (1.0f - satAmt) + sat * satAmt;
+                    y += warm * 0.35f * warmLow.processSample (c, y);
+                }
 
-            // bande passante
-            y = lowCutF.processSample (c, y);
-            y = hiCutF2.processSample (c, hiCutF1.processSample (c, y));
+                if (doHiss)
+                {
+                    const float nz = rng.nextFloat() * 2.0f - 1.0f;
+                    hissHp[c] += hissHpK * (nz - hissHp[c]);
+                    const float hp = nz - hissHp[c];
+                    hissLp[c] += hissLpK * (hp - hissLp[c]);
+                    y += hissLp[c] * hissAmp2;
+                }
 
-            ch[c][i] = dry * (1.0f - mix) + y * mix;
+                // bande passante
+                y = lowCutF.processSample (c, y);
+                y = hiCutF2.processSample (c, hiCutF1.processSample (c, y));
+
+                ch[c][i] = dry * (1.0f - mix) + y * mix;
+            }
         }
     }
 }
