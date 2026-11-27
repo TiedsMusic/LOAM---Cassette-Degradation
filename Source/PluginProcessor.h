@@ -42,7 +42,8 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     static std::vector<FactoryPreset> makeFactoryPresets();
 
-    using Delay = juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd>;
+    using Delay    = juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd>;
+    using DryDelay = juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None>;   // retard entier, moins coûteux
     using SVF   = juce::dsp::StateVariableTPTFilter<float>;
 
     std::atomic<float>* wowP     = nullptr;
@@ -58,7 +59,9 @@ private:
 
     double sr = 44100.0;
 
-    Delay wowDelay { 4096 }, dryDelay { 4096 };
+    Delay wowDelay { 4096 };
+    DryDelay dryDelay { 4096 };
+    float prevDelay = 0.0f;      // retard (en échantillons) à la fin de la tranche précédente
     SVF lowCutF, hiCutF1, hiCutF2, warmLow;
 
     // Modulation (wow / flutter) : sinus + dérive aléatoire lissée
